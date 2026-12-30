@@ -2,25 +2,21 @@
 
 import math
 import re
+import sys
 
 try:
     import tkinter as tk
     from tkinter import ttk
 except ImportError:
-    import sys
     print("Compare Objects needs tkinter, which isn't installed for this Python.")
     print()
     print("On Linux, tkinter is usually a separate system package:")
+    print("    sudo pacman -S tk                  (Arch)")
     print("    sudo apt install python3-tk        (Debian / Ubuntu)")
     print("    sudo dnf install python3-tkinter   (Fedora)")
     print("On macOS/Windows, installing Python from python.org includes it --")
     print("if you installed Python a different way, try that instead.")
     sys.exit(1)
-
-
-# ====================================================================
-# 3D math — camera, projection, ray-plane intersection
-# ====================================================================
 
 
 def vec3(x, y, z):
@@ -102,144 +98,129 @@ class OrbitCamera:
         return eye, forward, right, up
 
 
-def project(camera, viewport_w, viewport_h, p):
-    """World point -> (screen_x, screen_y, depth), or None if behind camera."""
-    eye, forward, right, up = camera.basis
-    rel = sub(p, eye)
-    cam_x = dot(rel, right)
-    cam_y = dot(rel, up)
-    cam_z = dot(rel, forward)
-    if cam_z <= 1e-6:
+class View:
+    """An OrbitCamera frozen for one viewport size and one frame."""
+
+    def __init__(self, camera, w, h):
+        self.eye, self.forward, self.right, self.up = camera.basis
+        self.cx, self.cy = w / 2, h / 2
+        self.f = (h / 2) / math.tan(camera.fov / 2)
+        self.near = camera.distance * 0.01
+
+    def _to_camera(self, p):
+        rel = sub(p, self.eye)
+        return (dot(rel, self.right), dot(rel, self.up), dot(rel, self.forward))
+
+    def _to_screen(self, c):
+        k = self.f / c[2]
+        return (self.cx + c[0] * k, self.cy - c[1] * k)
+
+    def project(self, p):
+        """World point -> (screen_x, screen_y), or None if behind the near plane."""
+        c = self._to_camera(p)
+        return self._to_screen(c) if c[2] >= self.near else None
+
+    def project_shape(self, points):
+        """Project a segment or convex polygon, cutting off any part behind the near plane."""
+        cam = [self._to_camera(p) for p in points]
+        out = []
+        for i, a in enumerate(cam):
+            b = cam[(i + 1) % len(cam)]
+            a_in, b_in = a[2] >= self.near, b[2] >= self.near
+            if a_in:
+                out.append(self._to_screen(a))
+            if a_in != b_in:
+                t = (self.near - a[2]) / (b[2] - a[2])
+                out.append(self._to_screen((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, self.near)))
+        return out
+
+    def ray_dir(self, sx, sy):
+        """Normalized world direction from the eye through a screen point."""
+        across = add(scale(self.right, sx - self.cx), scale(self.up, self.cy - sy))
+        return normalize(add(across, scale(self.forward, self.f)))
+
+
+def ray_ground_intersect(origin, direction, z):
+    """Point where a ray meets the horizontal plane at height z, or None."""
+    if abs(direction[2]) < 1e-9:
         return None
-    f = (viewport_h / 2) / math.tan(camera.fov / 2)
-    return (
-        viewport_w / 2 + (cam_x / cam_z) * f,
-        viewport_h / 2 - (cam_y / cam_z) * f,
-        cam_z,
-    )
+    t = (z - origin[2]) / direction[2]
+    return add(origin, scale(direction, t)) if t >= 0 else None
 
 
-def screen_to_ray(camera, viewport_w, viewport_h, sx, sy):
-    """Screen point -> (ray_origin, ray_direction), direction normalized."""
-    eye, forward, right, up = camera.basis
-    f = (viewport_h / 2) / math.tan(camera.fov / 2)
-    cam_x = sx - viewport_w / 2
-    cam_y = -(sy - viewport_h / 2)
-    direction = normalize(
-        add(add(scale(right, cam_x), scale(up, cam_y)), scale(forward, f))
-    )
-    return eye, direction
+def ray_box_distance(origin, direction, box):
+    """Distance along a ray to the box's surface; None on a miss or from inside it."""
+    t_in, t_out = -math.inf, math.inf
+    for o, d, lo, hi in zip(origin, direction, *box):
+        if abs(d) < 1e-12:
+            if not lo <= o <= hi:
+                return None
+            continue
+        t0, t1 = (lo - o) / d, (hi - o) / d
+        t_in, t_out = max(t_in, min(t0, t1)), min(t_out, max(t0, t1))
+    return t_in if 0 <= t_in <= t_out else None
 
 
-def ray_plane_intersect(ray_origin, ray_dir, plane_point, plane_normal):
-    """Intersect a ray with a plane (point + normal). None if parallel/behind."""
-    denom = dot(ray_dir, plane_normal)
-    if abs(denom) < 1e-9:
-        return None
-    t = dot(sub(plane_point, ray_origin), plane_normal) / denom
-    if t < 0:
-        return None
-    return add(ray_origin, scale(ray_dir, t))
+# A box is ((xmin, ymin, zmin), (xmax, ymax, zmax)).
 
 
-# ====================================================================
-# Geometry — cuboid faces, convex hull, point-in-polygon hit testing
-# ====================================================================
-def cuboid_faces(b):
-    """
-    Six faces of an axis-aligned box (dict with xmin/xmax/ymin/ymax/
-    zmin/zmax), each as (name, normal, [4 vertices]). Vertex order gives
-    the correct OUTWARD normal via (v1-v0) x (v2-v0) -- verified
-    computationally against expected normals before this was written.
-    """
-    xmin, xmax = b["xmin"], b["xmax"]
-    ymin, ymax = b["ymin"], b["ymax"]
-    zmin, zmax = b["zmin"], b["zmax"]
-    p = {
-        "000": (xmin, ymin, zmin), "100": (xmax, ymin, zmin),
-        "110": (xmax, ymax, zmin), "010": (xmin, ymax, zmin),
-        "001": (xmin, ymin, zmax), "101": (xmax, ymin, zmax),
-        "111": (xmax, ymax, zmax), "011": (xmin, ymax, zmax),
-    }
+def cuboid_faces(box):
+    """The box's six faces as (outward normal, [4 corners])."""
+    (x0, y0, z0), (x1, y1, z1) = box
     return [
-        {"name": "top", "normal": (0, 0, 1), "pts": [p["001"], p["101"], p["111"], p["011"]]},
-        {"name": "bottom", "normal": (0, 0, -1), "pts": [p["000"], p["010"], p["110"], p["100"]]},
-        {"name": "front", "normal": (0, -1, 0), "pts": [p["000"], p["100"], p["101"], p["001"]]},
-        {"name": "back", "normal": (0, 1, 0), "pts": [p["010"], p["011"], p["111"], p["110"]]},
-        {"name": "left", "normal": (-1, 0, 0), "pts": [p["000"], p["001"], p["011"], p["010"]]},
-        {"name": "right", "normal": (1, 0, 0), "pts": [p["100"], p["110"], p["111"], p["101"]]},
+        ((0, 0, 1), [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]),
+        ((0, 0, -1), [(x0, y0, z0), (x0, y1, z0), (x1, y1, z0), (x1, y0, z0)]),
+        ((0, -1, 0), [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)]),
+        ((0, 1, 0), [(x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0)]),
+        ((-1, 0, 0), [(x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0)]),
+        ((1, 0, 0), [(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)]),
     ]
 
 
-def all_corners(b):
-    xmin, xmax = b["xmin"], b["xmax"]
-    ymin, ymax = b["ymin"], b["ymax"]
-    zmin, zmax = b["zmin"], b["zmax"]
-    return [
-        (x, y, z)
-        for x in (xmin, xmax)
-        for y in (ymin, ymax)
-        for z in (zmin, zmax)
-    ]
+def all_corners(box):
+    (x0, y0, z0), (x1, y1, z1) = box
+    return [(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
 
 
-def convex_hull(points):
-    """
-    Andrew's monotone-chain convex hull. points: [(x,y), ...]. Returns
-    hull in CCW order.
-    """
-    pts = sorted(set(points))
-    if len(pts) <= 2:
-        return pts
-
-    def cross(o, a, b):
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-
-    lower = []
-    for p in pts:
-        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
-            lower.pop()
-        lower.append(p)
-    upper = []
-    for p in reversed(pts):
-        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
-            upper.pop()
-        upper.append(p)
-    return lower[:-1] + upper[:-1]
-
-
-def point_in_convex_polygon(pt, hull):
-    """True if `pt` is inside (or on the boundary of) the convex polygon."""
-    if len(hull) < 3:
-        return False
-    sign = 0
-    n = len(hull)
-    for i in range(n):
-        a = hull[i]
-        b = hull[(i + 1) % n]
-        cr = (b[0] - a[0]) * (pt[1] - a[1]) - (b[1] - a[1]) * (pt[0] - a[0])
-        if cr != 0:
-            s = 1 if cr > 0 else -1
-            if sign == 0:
-                sign = s
-            elif s != sign:
+def can_cover(front, back, eye):
+    """True if box `front` can hide any part of box `back` as seen from `eye`."""
+    separated = False
+    least_overlap, on_front_side = -math.inf, True
+    for e, flo, fhi, blo, bhi in zip(eye, *front, *back):
+        below, above = blo - fhi, flo - bhi
+        gap = max(below, above)
+        if gap >= 0:
+            # A plane fits between the boxes; `front` only covers from its own side of it.
+            separated = True
+            if (e >= fhi) if below >= above else (e <= flo):
                 return False
-    return True
+        elif gap > least_overlap:
+            least_overlap = gap
+            on_front_side = e < (fhi + blo) / 2 if below >= above else e > (flo + bhi) / 2
+    return separated or on_front_side
 
 
-def polygon_area(hull):
-    a = 0.0
-    n = len(hull)
-    for i in range(n):
-        p = hull[i]
-        q = hull[(i + 1) % n]
-        a += p[0] * q[1] - q[0] * p[1]
-    return abs(a) / 2
+def paint_order(blocks, view):
+    """
+    Blocks back to front. Sorting by center distance alone draws a small
+    object through a long one beside it, so use which box can cover which
+    and fall back to distance only for ties and cycles.
+    """
+    boxes = {b.id: b.bounds() for b in blocks}
+    remaining = sorted(blocks, key=lambda b: -dot(sub(b.center(), view.eye), view.forward))
+    covers = {
+        b.id: {o.id for o in blocks if o is not b and can_cover(boxes[b.id], boxes[o.id], view.eye)}
+        for b in blocks
+    }
+    order = []
+    while remaining:
+        b = next((r for r in remaining if not covers[r.id]), remaining[0])
+        remaining.remove(b)
+        order.append(b)
+        for waiting in covers.values():
+            waiting.discard(b.id)
+    return order
 
-
-# ====================================================================
-# Scene model — blocks, units, layout
-# ====================================================================
 
 UNIT_TO_M = {
     "mm": 0.001, "millimeter": 0.001, "millimeters": 0.001,
@@ -250,11 +231,15 @@ UNIT_TO_M = {
     "yd": 0.9144, "yard": 0.9144, "yards": 0.9144,
 }
 
+MIN_SIZE, MAX_LENGTH = 1e-5, 1e9
+
+_NUM = r"(?:\d+\.?\d*|\.\d+)"
 _FT_IN_RE = re.compile(
-    r"^(?P<ft>-?\d+(?:\.\d+)?)\s*(?:'|ft|feet|foot)\s*"
-    r"(?:(?P<in>\d+(?:\.\d+)?)\s*(?:\"|in|inch|inches)?)?$"
+    rf"^(?P<sign>[-+]?)(?P<ft>{_NUM})\s*(?:'|ft|feet|foot)\s*"
+    rf"(?P<in>{_NUM})\s*(?:\"|in|inch|inches)?$"
 )
-_NUM_UNIT_RE = re.compile(r"^(-?\d+(?:\.\d+)?)\s*([a-zA-Z\"']*)$")
+_NUM_UNIT_RE = re.compile(rf"^([-+]?{_NUM}(?:e[-+]?\d+)?)\s*([a-z\"']*)$")
+_QUOTES = str.maketrans({"\u2019": "'", "\u2032": "'", "\u201d": '"', "\u2033": '"'})
 
 PALETTE = [
     "#4C72B0", "#DD8452", "#55A868", "#C44E52", "#8172B2",
@@ -269,46 +254,44 @@ def to_meters(value, unit="m"):
     - If `value` is a string, it may carry its own unit
       ("6ft", "1.8m", "5'10\""); otherwise `unit` is the default.
     """
-    if isinstance(value, (int, float)):
-        u = unit.strip().lower()
-        if u not in UNIT_TO_M:
-            raise ValueError(f"Unknown unit: {unit!r}")
-        return float(value) * UNIT_TO_M[u]
-
-    s = str(value).strip()
-    if not s:
-        raise ValueError("Empty length value")
-    sl = s.lower()
-
-    m = _FT_IN_RE.match(sl)
+    s = str(value).strip().lower().translate(_QUOTES)
+    m = _FT_IN_RE.match(s)
     if m:
-        ft = float(m.group("ft"))
-        inch = float(m.group("in")) if m.group("in") else 0.0
-        return ft * UNIT_TO_M["ft"] + inch * UNIT_TO_M["in"]
-
-    m = _NUM_UNIT_RE.match(sl)
-    if m:
-        num = float(m.group(1))
-        u = m.group(2).strip().lower() or unit.strip().lower()
+        meters = float(m.group("ft")) * UNIT_TO_M["ft"] + float(m.group("in")) * UNIT_TO_M["in"]
+        if m.group("sign") == "-":
+            meters = -meters
+    else:
+        m = _NUM_UNIT_RE.match(s)
+        if not m:
+            raise ValueError(f"Could not parse length: {value!r}")
+        u = m.group(2) or unit.strip().lower()
         if u not in UNIT_TO_M:
             raise ValueError(f"Unknown unit {u!r} in {value!r}")
-        return num * UNIT_TO_M[u]
+        meters = float(m.group(1)) * UNIT_TO_M[u]
+    if abs(meters) > MAX_LENGTH:
+        raise ValueError(f"Length out of range: {value!r}")
+    return meters
 
-    raise ValueError(f"Could not parse length: {value!r}")
 
-
-def meters_to_ft_in(m):
-    total_in = m / UNIT_TO_M["in"]
-    ft = int(total_in // 12)
-    inch = total_in - ft * 12
-    return ft, inch
+def to_size(value, unit="m"):
+    """Like to_meters, but rejects sizes too small to be an object."""
+    meters = to_meters(value, unit)
+    if meters < MIN_SIZE:
+        raise ValueError(f"Size must be at least {MIN_SIZE * 1000:g} mm: {value!r}")
+    return meters
 
 
 def format_length(m, unit_mode="m"):
     if unit_mode == "m":
-        return f"{m:.2f} m" if m >= 1 else f"{m * 100:.1f} cm"
-    ft, inch = meters_to_ft_in(m)
-    return f'{inch:.1f}"' if ft == 0 else f'{ft}\'{inch:.1f}"'
+        if m >= 1:
+            return f"{m:.2f} m"
+        return f"{m * 100:.1f} cm" if m >= 0.01 else f"{m * 1000:.3g} mm"
+    inches = m / UNIT_TO_M["in"]
+    if inches < 1:
+        return f'{inches:.3g}"'
+    # Round before splitting, or 5'11.97" comes out as 5'12.0".
+    ft, tenths = divmod(round(inches * 10), 120)
+    return f"{ft}'{tenths / 10:.1f}\"" if ft else f'{tenths / 10:.1f}"'
 
 
 class Block:
@@ -318,10 +301,9 @@ class Block:
     so z=0 means resting on the ground).
     """
 
-    _next_color = 0
     _next_id = 1
 
-    def __init__(self, name, w, d, h, color=None):
+    def __init__(self, name, w, d, h, color=PALETTE[0]):
         self.id = Block._next_id
         Block._next_id += 1
         self.name = name
@@ -331,21 +313,16 @@ class Block:
         self.x = 0.0
         self.y = 0.0
         self.z = 0.0
-        if color is None:
-            color = PALETTE[Block._next_color % len(PALETTE)]
-            Block._next_color += 1
         self.color = color
 
-    @classmethod
-    def reset_color_cursor(cls):
-        cls._next_color = 0
-
     def bounds(self):
-        return {
-            "xmin": self.x - self.w / 2, "xmax": self.x + self.w / 2,
-            "ymin": self.y - self.d / 2, "ymax": self.y + self.d / 2,
-            "zmin": self.z, "zmax": self.z + self.h,
-        }
+        return (
+            (self.x - self.w / 2, self.y - self.d / 2, self.z),
+            (self.x + self.w / 2, self.y + self.d / 2, self.z + self.h),
+        )
+
+    def center(self):
+        return (self.x, self.y, self.z + self.h / 2)
 
     def dims_label(self, unit_mode="m"):
         return (f"{format_length(self.w, unit_mode)} × "
@@ -353,46 +330,40 @@ class Block:
                 f"{format_length(self.h, unit_mode)}")
 
 
-def arrange_side_by_side(blocks):
-    """Place blocks in a row along X, centered on Y=0, resting on Z=0."""
-    if not blocks:
-        return
+def pick_color(blocks):
+    """The palette color used least so far, earliest first."""
+    used = [b.color for b in blocks]
+    return min(PALETTE, key=used.count)
+
+
+def layout_gap(blocks):
     # Use each block's larger of width/depth so a "deep" object (e.g. a
     # bicycle's wheel-to-wheel length) still gets a generous gap even
     # though depth isn't the axis it's laid out along -- otherwise a deep
     # object can visually swallow a small neighbor from an angled camera.
-    avg_footprint = sum(max(b.w, b.d) for b in blocks) / len(blocks)
-    gap = max(avg_footprint * 0.2, 0.08)
-    cursor = 0.0
+    footprint = sum(max(b.w, b.d) for b in blocks) / len(blocks)
+    height = sum(b.h for b in blocks) / len(blocks)
+    return max(footprint * 0.2, height * 0.05)
+
+
+def arrange_side_by_side(blocks):
+    """Place blocks in a row along X, centered on Y=0, resting on Z=0."""
+    if not blocks:
+        return
+    gap = layout_gap(blocks)
+    cursor = -(sum(b.w for b in blocks) + gap * (len(blocks) - 1)) / 2
     for b in blocks:
-        b.x = cursor + b.w / 2
-        b.y = 0.0
-        b.z = 0.0
+        b.x, b.y, b.z = cursor + b.w / 2, 0.0, 0.0
         cursor += b.w + gap
-    total_width = cursor - gap
-    offset = total_width / 2
-    for b in blocks:
-        b.x -= offset
 
 
 def place_new_block_next_to_others(new_block, others):
-    if not others:
-        new_block.x = new_block.y = new_block.z = 0.0
-        return
-    max_x = max(b.bounds()["xmax"] for b in others)
-    avg_footprint = sum(max(b.w, b.d) for b in others) / len(others)
-    gap = max(avg_footprint * 0.2, 0.08)
-    new_block.x = max_x + gap + new_block.w / 2
-    new_block.y = 0.0
-    new_block.z = 0.0
+    new_block.x = new_block.y = new_block.z = 0.0
+    if others:
+        max_x = max(b.bounds()[1][0] for b in others)
+        new_block.x = max_x + layout_gap([*others, new_block]) + new_block.w / 2
 
 
-# ====================================================================
-# Application — rendering, interaction, panel UI
-# ====================================================================
-
-
-# ---- design tokens (matching the earlier web build) ----
 BG = "#161a22"
 BG_PANEL = "#1c212b"
 BG_ELEVATED = "#242b38"
@@ -415,8 +386,14 @@ FONT_MONO = ("Consolas", 9)
 FONT_MONO_SM = ("Consolas", 8)
 
 MIN_PHI, MAX_PHI = 0.06, math.pi / 2 - 0.03
-MIN_DIST, MAX_DIST = 0.25, 800.0
+MAX_DRAG = 6  # farthest a drag may reach, in camera distances
 LIGHT_DIR = normalize(vec3(0.45, -0.55, 0.72))
+CONTROL_MASK = 0x4
+# key -> (steps toward screen-right, steps away from the viewer)
+NUDGE_KEYS = {
+    "right": (1, 0), "d": (1, 0), "left": (-1, 0), "a": (-1, 0),
+    "up": (0, 1), "w": (0, 1), "down": (0, -1), "s": (0, -1),
+}
 
 
 def shade_color(hex_color, factor):
@@ -448,10 +425,12 @@ def nice_step(rng):
 class ScrollableFrame(tk.Frame):
     """A vertically-scrollable container (Tk has no built-in equivalent)."""
 
-    def __init__(self, container, width, **kwargs):
+    def __init__(self, container, **kwargs):
         super().__init__(container, bg=BG_PANEL, **kwargs)
-        self._canvas = tk.Canvas(self, bg=BG_PANEL, highlightthickness=0, width=width)
-        scrollbar = tk.Scrollbar(self, orient="vertical", command=self._canvas.yview)
+        self._canvas = tk.Canvas(self, bg=BG_PANEL, highlightthickness=0, width=1, height=1)
+        scrollbar = tk.Scrollbar(self, orient="vertical", command=self._canvas.yview, width=10,
+                                 bg=LINE, activebackground=TEXT_FAINT, troughcolor=BG_PANEL,
+                                 relief="flat", bd=0, highlightthickness=0, elementborderwidth=0)
         self.body = tk.Frame(self._canvas, bg=BG_PANEL)
 
         self.body.bind("<Configure>", lambda e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
@@ -459,14 +438,17 @@ class ScrollableFrame(tk.Frame):
         self._canvas.bind("<Configure>", lambda e: self._canvas.itemconfig(self._window, width=e.width))
         self._canvas.configure(yscrollcommand=scrollbar.set)
 
-        self._canvas.pack(side="left", fill="both", expand=True)
+        # Scrollbar first: whatever is packed last is squeezed out when space is short.
         scrollbar.pack(side="right", fill="y")
+        self._canvas.pack(side="left", fill="both", expand=True)
 
-        self._canvas.bind("<Enter>", lambda e: self._canvas.bind_all("<MouseWheel>", self._on_wheel))
-        self._canvas.bind("<Leave>", lambda e: self._canvas.unbind_all("<MouseWheel>"))
+        self.bind_all("<MouseWheel>", lambda e: self._on_wheel(e, -1 if e.delta > 0 else 1))
+        self.bind_all("<Button-4>", lambda e: self._on_wheel(e, -1))
+        self.bind_all("<Button-5>", lambda e: self._on_wheel(e, 1))
 
-    def _on_wheel(self, event):
-        self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+    def _on_wheel(self, event, direction):
+        if str(event.widget).startswith(str(self)) and self._canvas.yview() != (0.0, 1.0):
+            self._canvas.yview_scroll(direction, "units")
 
 
 class App:
@@ -477,31 +459,30 @@ class App:
         self.unit_mode = "m"
         self.camera = OrbitCamera(vec3(0, 0, 0), -1.0, 0.45, 10, 42)
         self.drag_state = None
+        self._suppress_pos_trace = False
 
         self._build_ui()
         self.fit_camera_to_scene()
-        self.canvas.bind("<Configure>", lambda e: self.render())
+        self.canvas.bind("<Configure>", self.on_resize)
         self.refresh_panel()
-        self.root.after(50, self.render)
 
-    # ================================================================
-    # layout
-    # ================================================================
     def _build_ui(self):
         self.root.configure(bg=BG)
         outer = tk.Frame(self.root, bg=BG)
         outer.pack(fill="both", expand=True)
 
-        # ---- 3D viewport ----
+        # 3D viewport
         canvas_wrap = tk.Frame(outer, bg=BG)
         canvas_wrap.pack(side="left", fill="both", expand=True)
         self.canvas = tk.Canvas(canvas_wrap, bg=BG, highlightthickness=0, cursor="arrow")
         self.canvas.pack(fill="both", expand=True)
 
         hint = ("drag (or middle-drag) empty space to orbit  ·  drag a block to move it  ·  shift+drag to raise/lower\n"
-                "arrow keys / WASD to nudge on the grid  ·  Q / E to raise/lower  ·  scroll to zoom")
-        tk.Label(canvas_wrap, text=hint, bg="#161a22", fg=TEXT_FAINT, font=FONT_MONO_SM, anchor="w",
-                 justify="left").place(x=14, rely=1.0, y=-36)
+                "arrow keys / WASD to nudge  ·  Q / E to raise/lower  ·  scroll to zoom\n"
+                "Del to remove  ·  U to switch units  ·  R to reset layout")
+        self.hint_label = tk.Label(canvas_wrap, text=hint, bg=BG, fg=TEXT_FAINT, font=FONT_MONO_SM,
+                                   justify="left")
+        self.hint_label.place(x=14, rely=1.0, y=-10, anchor="sw")
 
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_drag)
@@ -516,12 +497,15 @@ class App:
 
         self.root.bind("<Key>", self.on_key)
 
-        # ---- side panel ----
+        # side panel
         panel_outer = tk.Frame(outer, bg=BG_PANEL, width=340)
         panel_outer.pack(side="right", fill="y")
         panel_outer.pack_propagate(False)
 
-        scroller = ScrollableFrame(panel_outer, width=340)
+        # Outside the scroller, so a long object list can't push the form out of reach.
+        footer = tk.Frame(panel_outer, bg=BG_PANEL)
+        footer.pack(side="bottom", fill="x")
+        scroller = ScrollableFrame(panel_outer)
         scroller.pack(fill="both", expand=True)
         p = scroller.body
 
@@ -538,12 +522,13 @@ class App:
         self.detail_frame = tk.Frame(p, bg=BG_PANEL)
         self.detail_frame.pack(fill="x", padx=16, pady=(0, 14))
 
-        tk.Label(p, text="ADD OBJECT", bg=BG_PANEL, fg=TEXT_FAINT, font=FONT_LABEL_HEAD).pack(
+        tk.Frame(footer, bg=LINE_SOFT, height=1).pack(fill="x", pady=(0, 12))
+        tk.Label(footer, text="ADD OBJECT", bg=BG_PANEL, fg=TEXT_FAINT, font=FONT_LABEL_HEAD).pack(
             anchor="w", padx=16
         )
-        self._build_add_form(p)
+        self._build_add_form(footer)
 
-        btn_row = tk.Frame(p, bg=BG_PANEL)
+        btn_row = tk.Frame(footer, bg=BG_PANEL)
         btn_row.pack(fill="x", padx=16, pady=(14, 20))
         self._make_button(btn_row, "Reset layout", self.reset_layout).pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.units_btn = self._make_button(btn_row, "Units: m", self.toggle_units)
@@ -556,35 +541,45 @@ class App:
             parent, text=text, command=command, bg=bg, fg=fg,
             activebackground=ACCENT_STRONG if accent else BG_ELEVATED_HOVER,
             activeforeground=fg, font=FONT_UI_SM, relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=BG_PANEL, highlightcolor=ACCENT_STRONG,
             padx=10, pady=7, cursor="hand2",
         )
         return b
+
+    def _make_entry(self, parent, var, **kwargs):
+        return tk.Entry(parent, textvariable=var, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat",
+                        font=FONT_MONO, highlightthickness=1, highlightbackground=LINE,
+                        highlightcolor=ACCENT, **kwargs)
 
     def _build_add_form(self, parent):
         form = tk.Frame(parent, bg=BG_PANEL)
         form.pack(fill="x", padx=16, pady=(6, 0))
 
         self.add_name_var = tk.StringVar()
-        e = tk.Entry(form, textvariable=self.add_name_var, bg=BG, fg=TEXT, insertbackground=TEXT,
-                     relief="flat", font=FONT_MONO, highlightthickness=1,
-                     highlightbackground=LINE, highlightcolor=ACCENT)
-        e.insert(0, "")
-        e.pack(fill="x", pady=(0, 6))
-        e.bind("<FocusIn>", lambda ev: (e.delete(0, "end") if e.get() == "" else None))
-        self._add_placeholder(e, "Name")
+        tk.Label(form, text="Name", bg=BG_PANEL, fg=TEXT_FAINT, font=FONT_MONO_SM).pack(anchor="w")
+        self._add_name_entry = self._make_entry(form, self.add_name_var)
+        self._add_name_entry.pack(fill="x", pady=(0, 6))
 
         dims = tk.Frame(form, bg=BG_PANEL)
         dims.pack(fill="x", pady=(0, 6))
         self.add_x_var, self.add_y_var, self.add_z_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self._add_dims = []
         for col, (label, var) in enumerate((("X width", self.add_x_var), ("Y depth", self.add_y_var), ("Z height", self.add_z_var))):
             cell = tk.Frame(dims, bg=BG_PANEL)
             cell.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 4, 0))
             dims.grid_columnconfigure(col, weight=1)
             tk.Label(cell, text=label, bg=BG_PANEL, fg=TEXT_FAINT, font=FONT_MONO_SM).pack(anchor="w")
-            ent = tk.Entry(cell, textvariable=var, bg=BG, fg=TEXT, insertbackground=TEXT,
-                           relief="flat", font=FONT_MONO, highlightthickness=1,
-                           highlightbackground=LINE, highlightcolor=ACCENT, width=8)
+            ent = self._make_entry(cell, var, width=8)
             ent.pack(fill="x")
+            self._add_dims.append((var, ent))
+
+        style = ttk.Style(self.root)
+        style.configure("TCombobox", foreground=TEXT, background=BG_ELEVATED, arrowcolor=TEXT_DIM, padding=3)
+        style.map("TCombobox", fieldbackground=[("readonly", BG)], background=[("active", BG_ELEVATED_HOVER)],
+                  selectbackground=[("readonly", BG)], selectforeground=[("readonly", TEXT)])
+        for option, value in (("background", BG), ("foreground", TEXT),
+                              ("selectBackground", ACCENT), ("selectForeground", ACCENT_INK)):
+            self.root.option_add(f"*TCombobox*Listbox.{option}", value)
 
         self.add_unit_var = tk.StringVar(value="m")
         unit_combo = ttk.Combobox(
@@ -593,161 +588,113 @@ class App:
         )
         unit_combo.pack(fill="x", pady=(0, 8))
 
-        self._add_name_entry = e
+        for widget in (self._add_name_entry, unit_combo, *(ent for _, ent in self._add_dims)):
+            widget.bind("<Return>", lambda e: self.add_block_from_form())
+            widget.bind("<KP_Enter>", lambda e: self.add_block_from_form())
         self._make_button(form, "Add object", self.add_block_from_form, accent=True).pack(fill="x")
 
-    def _add_placeholder(self, entry, text):
-        entry.config(fg=TEXT_FAINT)
-        entry.insert(0, text)
-
-        def on_focus_in(_e):
-            if entry.get() == text:
-                entry.delete(0, "end")
-                entry.config(fg=TEXT)
-
-        def on_focus_out(_e):
-            if not entry.get():
-                entry.config(fg=TEXT_FAINT)
-                entry.insert(0, text)
-
-        entry.bind("<FocusIn>", on_focus_in)
-        entry.bind("<FocusOut>", on_focus_out)
-
-    # ================================================================
-    # camera / bounds
-    # ================================================================
     def scene_bounds(self):
         if not self.blocks:
-            return {"minX": -1, "maxX": 1, "minY": -1, "maxY": 1, "minZ": 0, "maxZ": 1}
-        xs0, xs1, ys0, ys1, zs0, zs1 = [], [], [], [], [], []
-        for b in self.blocks:
-            bd = b.bounds()
-            xs0.append(bd["xmin"]); xs1.append(bd["xmax"])
-            ys0.append(bd["ymin"]); ys1.append(bd["ymax"])
-            zs0.append(bd["zmin"]); zs1.append(bd["zmax"])
-        return {"minX": min(xs0), "maxX": max(xs1), "minY": min(ys0), "maxY": max(ys1),
-                "minZ": min(zs0), "maxZ": max(zs1)}
+            return (-1.0, -1.0, 0.0), (1.0, 1.0, 1.0)
+        lows, highs = zip(*(b.bounds() for b in self.blocks))
+        return tuple(map(min, zip(*lows))), tuple(map(max, zip(*highs)))
+
+    def scene_diag(self):
+        lo, hi = self.scene_bounds()
+        return length(sub(hi, lo))
 
     def fit_camera_to_scene(self):
-        b = self.scene_bounds()
-        cx, cy, cz = (b["minX"] + b["maxX"]) / 2, (b["minY"] + b["maxY"]) / 2, (b["minZ"] + b["maxZ"]) / 2
-        diag = max(length(vec3(b["maxX"] - b["minX"], b["maxY"] - b["minY"], b["maxZ"] - b["minZ"])), 0.5)
-        self.camera.target = vec3(cx, cy, cz)
-        self.camera.distance = max(diag * 1.35 / math.tan(self.camera.fov / 2) * 0.62, diag * 1.1)
+        self.camera.target = scale(add(*self.scene_bounds()), 0.5)
+        self.camera.distance = self.scene_diag() * 0.837 / math.tan(self.camera.fov / 2)
 
-    def ensure_visible(self, block):
-        center_dist = length(sub(vec3(block.x, block.y, block.z + block.h / 2), self.camera.target))
-        if center_dist > self.camera.distance * 0.85:
-            self.camera.distance = center_dist / 0.7
+    def is_fully_visible(self, block):
+        w, h = self.canvas_size()
+        points = [self.view().project(c) for c in all_corners(block.bounds())]
+        return all(p and 0 <= p[0] <= w and 0 <= p[1] <= h for p in points)
 
     def nudge_step(self):
-        if not self.blocks:
-            return 0.05
-        m = max(max(b.w, b.d, b.h) for b in self.blocks)
-        return max(m * 0.02, 0.01)
+        return max(max(b.w, b.d, b.h) for b in self.blocks) * 0.02
 
     def find_block(self, block_id):
         return next((b for b in self.blocks if b.id == block_id), None)
 
-    # ================================================================
-    # rendering
-    # ================================================================
     def canvas_size(self):
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         return (w if w > 1 else 800, h if h > 1 else 600)
+
+    def view(self):
+        return View(self.camera, *self.canvas_size())
+
+    def on_resize(self, event):
+        self.hint_label.config(wraplength=max(event.width - 28, 1))
+        self.render()
 
     def draw_outlined_text(self, x, y, text, fill, font):
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             self.canvas.create_text(x + dx, y + dy, text=text, fill="#0c0e14", font=font)
         self.canvas.create_text(x, y, text=text, fill=fill, font=font)
 
-    def draw_ground_grid(self, w, h):
-        b = self.scene_bounds()
-        span_x, span_y = max(b["maxX"] - b["minX"], 1), max(b["maxY"] - b["minY"], 1)
-        pad = max(span_x, span_y) * 0.9 + 1
-        cx, cy = (b["minX"] + b["maxX"]) / 2, (b["minY"] + b["maxY"]) / 2
-        x0, x1, y0, y1 = cx - pad, cx + pad, cy - pad, cy + pad
+    def draw_ground_grid(self, view):
+        (x0, y0, _), (x1, y1, _) = self.scene_bounds()
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        pad = max(x1 - x0, y1 - y0) * 0.9 + self.scene_diag() * 0.5
         step = nice_step(pad * 2)
 
-        x = math.floor(x0 / step) * step
-        while x <= x1:
-            p1, p2 = project(self.camera, w, h, vec3(x, y0, 0)), project(self.camera, w, h, vec3(x, y1, 0))
-            if p1 and p2:
-                self.canvas.create_line(p1[0], p1[1], p2[0], p2[1], fill="#2c2a1e", width=1)
-            x += step
-        y = math.floor(y0 / step) * step
-        while y <= y1:
-            p1, p2 = project(self.camera, w, h, vec3(x0, y, 0)), project(self.camera, w, h, vec3(x1, y, 0))
-            if p1 and p2:
-                self.canvas.create_line(p1[0], p1[1], p2[0], p2[1], fill="#2c2a1e", width=1)
-            y += step
+        def line(a, b):
+            pts = view.project_shape((a, b))
+            if pts:
+                self.canvas.create_line(*pts, fill="#2c2a1e", width=1)
 
-    def draw_block_faces(self, b, w, h):
-        bnd = b.bounds()
-        eye = self.camera.eye
+        for i in range(math.floor((cx - pad) / step), math.floor((cx + pad) / step) + 1):
+            line((i * step, cy - pad, 0), (i * step, cy + pad, 0))
+        for i in range(math.floor((cy - pad) / step), math.floor((cy + pad) / step) + 1):
+            line((cx - pad, i * step, 0), (cx + pad, i * step, 0))
+
+    def draw_block_faces(self, b, view):
         is_sel = self.selected_id == b.id
-        for face in cuboid_faces(bnd):
-            pts3 = face["pts"]
-            cx = (pts3[0][0] + pts3[2][0]) / 2
-            cy = (pts3[0][1] + pts3[2][1]) / 2
-            cz = (pts3[0][2] + pts3[2][2]) / 2
-            if dot(face["normal"], sub(eye, (cx, cy, cz))) <= 0:
+        for normal, corners in cuboid_faces(b.bounds()):
+            if dot(normal, sub(view.eye, corners[0])) <= 0:
                 continue
-            screen_pts = [project(self.camera, w, h, vec3(*p)) for p in pts3]
-            if any(p is None for p in screen_pts):
+            pts = view.project_shape(corners)
+            if not pts:
                 continue
-            brightness = max(0.4, min(1.15, dot(face["normal"], LIGHT_DIR) * 0.75 + 0.55))
-            flat = [c for p in screen_pts for c in (p[0], p[1])]
+            brightness = max(0.4, min(1.15, dot(normal, LIGHT_DIR) * 0.75 + 0.55))
             self.canvas.create_polygon(
-                *flat, fill=shade_color(b.color, brightness),
+                *pts, fill=shade_color(b.color, brightness),
                 outline=ACCENT_STRONG if is_sel else "#0a0c12", width=2.5 if is_sel else 1,
             )
 
-    def draw_label(self, b, index, w, h):
-        bnd = b.bounds()
-        scr = project(self.camera, w, h, vec3(b.x, b.y, bnd["zmax"]))
+    def draw_label(self, b, number, view):
+        scr = view.project((b.x, b.y, b.z + b.h))
         if not scr:
             return
         is_sel = self.selected_id == b.id
-        self.draw_outlined_text(scr[0], scr[1] - 20, f"{index + 1}. {b.name}",
+        self.draw_outlined_text(scr[0], scr[1] - 20, f"{number}. {b.name}",
                                  ACCENT_STRONG if is_sel else TEXT, FONT_LABEL_HEAD)
         self.draw_outlined_text(scr[0], scr[1] - 7, b.dims_label(self.unit_mode), "#b7bfcf", FONT_MONO_SM)
 
     def render(self):
-        w, h = self.canvas_size()
         self.canvas.delete("all")
         if not self.blocks:
+            w, h = self.canvas_size()
             self.canvas.create_text(w / 2, h / 2, text="Nothing to compare yet — add an object to get started.",
                                      fill=TEXT_FAINT, font=FONT_UI)
             return
-        self.draw_ground_grid(w, h)
-        ordered = sorted(
-            self.blocks,
-            key=lambda b: -dot(sub(vec3(b.x, b.y, b.z + b.h / 2), self.camera.eye), self.camera.basis[1]),
-        )
+        view = self.view()
+        self.draw_ground_grid(view)
+        ordered = paint_order(self.blocks, view)
         for b in ordered:
-            self.draw_block_faces(b, w, h)
-        for i, b in enumerate(self.blocks):
-            self.draw_label(b, i, w, h)
+            self.draw_block_faces(b, view)
+        numbers = {b.id: i for i, b in enumerate(self.blocks, 1)}
+        for b in sorted(ordered, key=lambda b: b.id == self.selected_id):
+            self.draw_label(b, numbers[b.id], view)
 
-    # ================================================================
-    # hit testing + pointer interaction
-    # ================================================================
     def hit_test_blocks(self, mx, my):
-        w, h = self.canvas_size()
-        best, best_depth = None, float("inf")
-        for b in self.blocks:
-            corners = all_corners(b.bounds())
-            screen_pts = [project(self.camera, w, h, vec3(*c)) for c in corners]
-            screen_pts = [(p[0], p[1]) for p in screen_pts if p is not None]
-            if len(screen_pts) < 3:
-                continue
-            hull = convex_hull(screen_pts)
-            if point_in_convex_polygon((mx, my), hull):
-                depth = dot(sub(vec3(b.x, b.y, b.z + b.h / 2), self.camera.eye), self.camera.basis[1])
-                if depth < best_depth:
-                    best_depth, best = depth, b
-        return best
+        """The nearest block under a screen point, or None."""
+        view = self.view()
+        direction = view.ray_dir(mx, my)
+        hits = [(ray_box_distance(view.eye, direction, b.bounds()), b) for b in self.blocks]
+        return min((h for h in hits if h[0] is not None), key=lambda h: h[0], default=(None, None))[1]
 
     def on_press(self, event):
         self.canvas.focus_set()
@@ -758,11 +705,11 @@ class App:
             if shift:
                 self.drag_state = {"mode": "height", "block_id": hit.id, "last_y": event.y}
             else:
-                w, h = self.canvas_size()
-                origin, direction = screen_to_ray(self.camera, w, h, event.x, event.y)
-                hp = ray_plane_intersect(origin, direction, vec3(0, 0, hit.z), vec3(0, 0, 1))
-                offset = (hit.x - hp[0], hit.y - hp[1]) if hp else (0.0, 0.0)
-                self.drag_state = {"mode": "move", "block_id": hit.id, "plane_z": hit.z, "offset": offset}
+                # Drag the block's base, not the grabbed point: a ray through the top
+                # of a tall block can meet the ground far behind it, or never.
+                base = self.view().project((hit.x, hit.y, hit.z)) or (event.x, event.y)
+                self.drag_state = {"mode": "move", "block_id": hit.id,
+                                   "offset": (base[0] - event.x, base[1] - event.y)}
             self.canvas.config(cursor="fleur")
         else:
             self.drag_state = {"mode": "orbit", "last_x": event.x, "last_y": event.y}
@@ -781,7 +728,6 @@ class App:
         if not self.drag_state:
             return
         mode = self.drag_state["mode"]
-        w, h = self.canvas_size()
         if mode == "orbit":
             dx, dy = event.x - self.drag_state["last_x"], event.y - self.drag_state["last_y"]
             self.camera.theta -= dx * 0.007
@@ -792,11 +738,12 @@ class App:
             b = self.find_block(self.drag_state["block_id"])
             if not b:
                 return
-            origin, direction = screen_to_ray(self.camera, w, h, event.x, event.y)
-            hp = ray_plane_intersect(origin, direction, vec3(0, 0, self.drag_state["plane_z"]), vec3(0, 0, 1))
-            if hp:
-                b.x = hp[0] + self.drag_state["offset"][0]
-                b.y = hp[1] + self.drag_state["offset"][1]
+            view = self.view()
+            ox, oy = self.drag_state["offset"]
+            hp = ray_ground_intersect(view.eye, view.ray_dir(event.x + ox, event.y + oy), b.z)
+            # Near the horizon a pixel covers a huge distance, so stop short of it.
+            if hp and length(sub(hp, view.eye)) <= self.camera.distance * MAX_DRAG:
+                b.x, b.y = hp[0], hp[1]
                 self.render()
                 self.update_detail_fields_live()
         elif mode == "height":
@@ -810,8 +757,7 @@ class App:
             # meters scale, keyed off camera distance so it still feels
             # consistent at any zoom level, has no such blowup.
             dy = event.y - self.drag_state["last_y"]
-            scale = self.camera.distance * 0.0015
-            b.z = max(0.0, b.z - dy * scale)
+            b.z = max(0.0, b.z - dy * self.camera.distance * 0.0015)
             self.drag_state["last_y"] = event.y
             self.render()
             self.update_detail_fields_live()
@@ -828,62 +774,55 @@ class App:
         hit = self.hit_test_blocks(event.x, event.y)
         self.canvas.config(cursor="hand2" if hit else "arrow")
 
-    def zoom_step(self, direction):
-        factor = math.exp(-direction * 0.12)
-        self.camera.distance = min(MAX_DIST, max(MIN_DIST, self.camera.distance * factor))
+    def zoom_by(self, factor):
+        diag = self.scene_diag()
+        self.camera.distance = min(diag * 25, max(diag * 0.02, self.camera.distance * factor))
         self.render()
 
+    def zoom_step(self, direction):
+        self.zoom_by(math.exp(-direction * 0.12))
+
     def on_wheel(self, event):
-        factor = math.exp(-event.delta * 0.001)
-        self.camera.distance = min(MAX_DIST, max(MIN_DIST, self.camera.distance * factor))
-        self.render()
+        self.zoom_by(math.exp(-event.delta * 0.001))
+
+    def screen_axes(self):
+        """The world X/Y directions closest to screen-right and away from the viewer."""
+        fx, fy = -math.cos(self.camera.theta), -math.sin(self.camera.theta)
+        away = (math.copysign(1, fx), 0) if abs(fx) > abs(fy) else (0, math.copysign(1, fy))
+        return (away[1], -away[0]), away
 
     def on_key(self, event):
         focused = self.root.focus_get()
-        if isinstance(focused, (tk.Entry, ttk.Entry, ttk.Combobox)):
+        if isinstance(focused, (tk.Entry, ttk.Entry, ttk.Combobox)) or event.state & CONTROL_MASK:
             return
-        key = event.keysym
-        if key in ("Delete", "BackSpace"):
-            if self.selected_id is not None:
-                self.delete_block(self.selected_id)
-        elif key in ("u", "U"):
+        key = event.keysym.lower()
+        if key == "u":
             self.toggle_units()
-        elif key in ("r", "R"):
+            return
+        if key == "r":
             self.reset_layout()
-        elif key in ("Left", "Right", "Up", "Down", "a", "A", "d", "D", "w", "W", "s", "S"):
-            # Arrow keys and WASD are equivalent: both nudge the selected
-            # block around on the grid (X/Y). W/Up = away, S/Down =
-            # toward, A/Left = left, D/Right = right.
-            b = self.find_block(self.selected_id)
-            if not b:
-                return
-            step = self.nudge_step()
-            if key in ("Left", "a", "A"):
-                b.x -= step
-            elif key in ("Right", "d", "D"):
-                b.x += step
-            elif key in ("Up", "w", "W"):
-                b.y += step
-            elif key in ("Down", "s", "S"):
-                b.y -= step
-            self.render()
-            self.update_detail_fields_live()
-        elif key in ("q", "Q"):
-            b = self.find_block(self.selected_id)
-            if b:
-                b.z += self.nudge_step()
-                self.render()
-                self.update_detail_fields_live()
-        elif key in ("e", "E"):
-            b = self.find_block(self.selected_id)
-            if b:
-                b.z = max(0.0, b.z - self.nudge_step())
-                self.render()
-                self.update_detail_fields_live()
+            return
+        b = self.find_block(self.selected_id)
+        if not b:
+            return
+        if key in ("delete", "backspace"):
+            self.delete_block(b.id)
+            return
+        step = self.nudge_step()
+        right, away = self.screen_axes()
+        if key in NUDGE_KEYS:
+            across, along = NUDGE_KEYS[key]
+            b.x += (right[0] * across + away[0] * along) * step
+            b.y += (right[1] * across + away[1] * along) * step
+        elif key == "q":
+            b.z += step
+        elif key == "e":
+            b.z = max(0.0, b.z - step)
+        else:
+            return
+        self.render()
+        self.update_detail_fields_live()
 
-    # ================================================================
-    # panel actions
-    # ================================================================
     def select_block(self, block_id):
         self.selected_id = block_id
         self.refresh_panel()
@@ -900,39 +839,33 @@ class App:
         self.render()
 
     def add_block_from_form(self):
-        name = self.add_name_var.get().strip()
-        if not name or name == "Name":
-            name = f"Object {len(self.blocks) + 1}"
-        unit = self.add_unit_var.get() or "m"
-        try:
-            xv = float(self.add_x_var.get())
-            yv = float(self.add_y_var.get())
-            zv = float(self.add_z_var.get())
-            if not (xv > 0 and yv > 0 and zv > 0):
-                raise ValueError
-        except ValueError:
-            self._flash_form_error()
+        unit = self.add_unit_var.get()
+        sizes, bad = [], []
+        for var, entry in self._add_dims:
+            try:
+                sizes.append(to_size(var.get(), unit))
+            except ValueError:
+                bad.append(entry)
+        if bad:
+            self._flash_error(bad)
             return
-        blk = Block(name, to_meters(xv, unit), to_meters(yv, unit), to_meters(zv, unit))
+        name = self.add_name_var.get().strip() or f"Object {len(self.blocks) + 1}"
+        blk = Block(name, *sizes, color=pick_color(self.blocks))
         place_new_block_next_to_others(blk, self.blocks)
         self.blocks.append(blk)
-        self.ensure_visible(blk)
-        self.selected_id = blk.id
+        if len(self.blocks) == 1 or not self.is_fully_visible(blk):
+            self.fit_camera_to_scene()
 
-        self.add_name_var.set("")
-        self.add_x_var.set("")
-        self.add_y_var.set("")
-        self.add_z_var.set("")
-        self._add_name_entry.config(fg=TEXT_FAINT)
-        self._add_name_entry.insert(0, "Name")
+        for var in (self.add_name_var, self.add_x_var, self.add_y_var, self.add_z_var):
+            var.set("")
+        self._add_name_entry.focus_set()
+        self.select_block(blk.id)
 
-        self.refresh_panel()
-        self.render()
-
-    def _flash_form_error(self):
-        orig = self._add_name_entry.cget("highlightbackground")
-        self._add_name_entry.config(highlightbackground=DANGER)
-        self.root.after(500, lambda: self._add_name_entry.config(highlightbackground=orig))
+    def _flash_error(self, entries):
+        entries[0].focus_set()
+        for entry in entries:
+            entry.config(highlightbackground=DANGER, highlightcolor=DANGER)
+            self.root.after(700, lambda e=entry: e.config(highlightbackground=LINE, highlightcolor=ACCENT))
 
     def reset_layout(self):
         arrange_side_by_side(self.blocks)
@@ -946,9 +879,6 @@ class App:
         self.refresh_panel()
         self.render()
 
-    # ================================================================
-    # panel rendering
-    # ================================================================
     def refresh_panel(self):
         self._refresh_list()
         self._refresh_detail()
@@ -970,6 +900,10 @@ class App:
             swatch = tk.Frame(row, bg=b.color, width=11, height=11)
             swatch.pack(side="left", padx=(8, 8), pady=8)
 
+            # Before the text, so a long name can't squeeze it out of the row.
+            del_btn = tk.Label(row, text="\u00d7", bg=row["bg"], fg=TEXT_FAINT, font=("Segoe UI", 13), cursor="hand2")
+            del_btn.pack(side="right", padx=(6, 10))
+
             text_col = tk.Frame(row, bg=row["bg"])
             text_col.pack(side="left", fill="x", expand=True, pady=6)
             name_lbl = tk.Label(text_col, text=f"{i + 1}. {b.name}", bg=row["bg"], fg=TEXT,
@@ -979,18 +913,20 @@ class App:
                                  font=FONT_MONO_SM, anchor="w")
             dims_lbl.pack(fill="x")
 
-            del_btn = tk.Label(row, text="\u00d7", bg=row["bg"], fg=TEXT_FAINT, font=("Segoe UI", 13), cursor="hand2")
-            del_btn.pack(side="right", padx=(0, 10))
-
             for widget in (row, swatch, text_col, name_lbl, dims_lbl):
-                widget.bind("<Button-1>", lambda e, bid=b.id: self.select_block(bid))
+                widget.bind("<Button-1>", lambda e, bid=b.id: self._on_row_click(bid))
             del_btn.bind("<Button-1>", lambda e, bid=b.id: self.delete_block(bid))
             del_btn.bind("<Enter>", lambda e, w=del_btn: w.config(fg=DANGER_STRONG))
             del_btn.bind("<Leave>", lambda e, w=del_btn: w.config(fg=TEXT_FAINT))
 
+    def _on_row_click(self, block_id):
+        self.canvas.focus_set()  # so the keyboard shortcuts act on the new selection
+        self.select_block(block_id)
+
     def _refresh_detail(self):
         for child in self.detail_frame.winfo_children():
             child.destroy()
+        self.pos_vars = {}
         b = self.find_block(self.selected_id)
         if not b:
             return
@@ -1006,28 +942,29 @@ class App:
         tk.Label(inner, text=b.dims_label(self.unit_mode), bg=BG_ELEVATED, fg=TEXT_DIM, font=FONT_MONO_SM,
                  anchor="w").pack(fill="x", pady=(0, 8))
 
-        self.pos_vars = {}
         for axis in ("X", "Y", "Z"):
             row = tk.Frame(inner, bg=BG_ELEVATED)
             row.pack(fill="x", pady=2)
             tk.Label(row, text=axis, bg=BG_ELEVATED, fg=TEXT_FAINT, font=FONT_MONO, width=2).pack(side="left")
-            var = tk.StringVar(value=f"{getattr(b, axis.lower()):.3f}")
-            ent = tk.Entry(row, textvariable=var, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat",
-                           font=FONT_MONO, highlightthickness=1, highlightbackground=LINE, highlightcolor=ACCENT)
+            var = tk.StringVar(value=f"{getattr(b, axis.lower()):.4f}")
+            ent = self._make_entry(row, var)
             ent.pack(side="left", fill="x", expand=True)
+            ent.bind("<Return>", lambda e: self.canvas.focus_set())
+            ent.bind("<KP_Enter>", lambda e: self.canvas.focus_set())
+            ent.bind("<FocusOut>", lambda e: self.update_detail_fields_live())
             self.pos_vars[axis] = var
             var.trace_add("write", lambda *_a, axis=axis, var=var: self._on_pos_var_change(axis, var))
         tk.Label(inner, text="position in meters, from center", bg=BG_ELEVATED, fg=TEXT_FAINT,
                  font=FONT_MONO_SM).pack(anchor="w", pady=(6, 0))
 
     def _on_pos_var_change(self, axis, var):
-        if getattr(self, "_suppress_pos_trace", False):
+        if self._suppress_pos_trace:
             return
         b = self.find_block(self.selected_id)
         if not b:
             return
         try:
-            v = float(var.get())
+            v = to_meters(var.get())
         except ValueError:
             return
         if axis == "Z":
@@ -1037,7 +974,7 @@ class App:
 
     def update_detail_fields_live(self):
         b = self.find_block(self.selected_id)
-        if not b or not hasattr(self, "pos_vars"):
+        if not b:
             return
         # Suppress the write-trace while programmatically refreshing the
         # display during a drag -- otherwise setting the box to its
@@ -1045,8 +982,8 @@ class App:
         # that rounded value back over the drag's full-precision result,
         # on every axis, even the ones this drag never touched.
         self._suppress_pos_trace = True
-        for axis in ("X", "Y", "Z"):
-            self.pos_vars[axis].set(f"{getattr(b, axis.lower()):.3f}")
+        for axis, var in self.pos_vars.items():
+            var.set(f"{getattr(b, axis.lower()):.4f}")
         self._suppress_pos_trace = False
 
 
@@ -1059,31 +996,23 @@ def run(blocks):
     root.mainloop()
 
 
-# ====================================================================
-# Default objects — starts empty; add objects from the window itself
-# ("Add object" form in the panel), or list some here to have them
-# pre-loaded every time you run the script. Keep objects within a
-# couple orders of magnitude of each other for a readable view --
-# comparing a coin to a skyscraper works mathematically, but the coin
-# will be a barely-visible sliver, same as on any real size-comparison
-# site.
-#
-# Obj("Door", 0.81, 0.05, 2.03, "m"),
-# Obj("Refrigerator", 0.90, 0.70, 1.80, "m"),
-# ====================================================================
-
 def Obj(name, x, y, z, unit="m"):
     return (name, x, y, z, unit)
 
 
+# Objects to pre-load every time the script runs. The window can add more.
+# Keep them within a couple orders of magnitude of each other: a coin
+# beside a skyscraper works, but the coin will be a barely-visible sliver.
+#
+# Obj("Door", 0.81, 0.05, 2.03, "m"),
+# Obj("Refrigerator", 0.90, 0.70, 1.80, "m"),
 OBJECTS = []
 
 
 def main():
-    Block.reset_color_cursor()
     blocks = []
     for name, x, y, z, unit in OBJECTS:
-        blocks.append(Block(name, to_meters(x, unit), to_meters(y, unit), to_meters(z, unit)))
+        blocks.append(Block(name, to_size(x, unit), to_size(y, unit), to_size(z, unit), pick_color(blocks)))
     arrange_side_by_side(blocks)
     run(blocks)
 
